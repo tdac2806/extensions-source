@@ -7,11 +7,13 @@ import android.graphics.Canvas
 import android.graphics.Rect
 import androidx.preference.PreferenceScreen
 import androidx.preference.SwitchPreferenceCompat
+import eu.kanade.tachiyomi.network.HttpException
 import eu.kanade.tachiyomi.source.ConfigurableSource
 import eu.kanade.tachiyomi.source.model.FilterList
 import keiyoushi.annotation.Source
 import keiyoushi.network.Fetch
 import keiyoushi.network.get
+import keiyoushi.network.post
 import keiyoushi.network.rateLimit
 import keiyoushi.source.KeiSource
 import keiyoushi.source.model.MangasPage
@@ -25,9 +27,12 @@ import keiyoushi.utils.intOrNull
 import keiyoushi.utils.parseAs
 import keiyoushi.utils.string
 import keiyoushi.utils.toJsonElement
+import keiyoushi.utils.toJsonRequestBody
 import keiyoushi.utils.toJsonString
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
@@ -35,6 +40,8 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import okhttp3.CacheControl
+import okhttp3.Cookie
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -46,14 +53,19 @@ import okhttp3.ResponseBody.Companion.asResponseBody
 import okio.Buffer
 import okio.IOException
 import org.jsoup.nodes.Document
+import java.net.URLDecoder
+import java.net.URLEncoder
 import kotlin.io.use
+import kotlin.time.Duration.Companion.days
 import kotlin.time.Duration.Companion.seconds
+import kotlin.time.Instant
 
 @Source
 abstract class AsuraScans :
     KeiSource(),
     ConfigurableSource {
     private val apiUrl = "https://api.asurascans.com/api"
+    private val authMutex = Mutex()
 
     private val preferences: SharedPreferences = getPreferences {
         if (contains("pref_url_map")) {
@@ -213,17 +225,13 @@ abstract class AsuraScans :
 
         client.get(url, Fetch.DOCUMENT).use { response ->
             val document = response.asJsoup()
-            var pages = try {
+            var pages = if (document.selectFirst("[props*=pages]") != null) {
                 document.extractAstroProp<PageListDto>("pages").pages
-            } catch (_: Exception) {
+            } else {
                 emptyList()
             }
 
             if (pages.isEmpty()) {
-                val accessToken = client.cookieJar.loadForRequest(baseUrl.toHttpUrl())
-                    .find { it.name == "access_token" }?.value
-                    ?: return emptyList()
-
                 val pageToken = document.selectFirst("script:containsData(pageToken)")
                     ?.data()?.let { PAGE_TOKEN_REGEX.find(it)?.groupValues?.get(1) }
                     ?: "asura-reader-2026"
@@ -231,18 +239,7 @@ abstract class AsuraScans :
                 val mangaSlug = response.request.url.pathSegments[1]
                 val number = response.request.url.pathSegments[3]
                 val url = "$apiUrl/series/$mangaSlug/chapters/$number"
-                val headers = headersBuilder()
-                    .set("Authorization", "Bearer $accessToken")
-                    .set("X-Page-Token", pageToken)
-                    .build()
-
-                pages = try {
-                    client.get(url, headers, Fetch.XHR).use { premiumResponse ->
-                        premiumResponse.parseAs<PremiumPageListDto>().data.chapter.pages
-                    }
-                } catch (_: Exception) {
-                    emptyList()
-                }
+                pages = getAuthenticatedPages(url, pageToken)
             }
 
             return pages.mapIndexed { index, pageDto ->
@@ -262,6 +259,87 @@ abstract class AsuraScans :
                 Page(index, imageUrl = url)
             }
         }
+    }
+
+    private suspend fun getAuthenticatedPages(url: String, pageToken: String): List<PageDto> {
+        var accessToken = getAuthToken("access_token") ?: refreshAccessToken(null)
+
+        suspend fun requestPages(): Response {
+            val headers = headersBuilder()
+                .set("Authorization", "Bearer $accessToken")
+                .set("X-Page-Token", pageToken)
+                .build()
+            return client.get(url, headers, Fetch.XHR, cacheControl = CacheControl.FORCE_NETWORK, ensureSuccess = false)
+        }
+
+        var response = requestPages()
+        if (response.code == 401) {
+            response.close()
+            accessToken = refreshAccessToken(accessToken)
+            response = requestPages()
+        }
+
+        return response.use {
+            when {
+                it.code == 401 -> throw IOException("Asura Scans session expired. Log in again in WebView.")
+                it.code == 403 -> throw IOException("Asura Scans denied access to this chapter. Check your subscription on the site.")
+                !it.isSuccessful -> throw HttpException(it.code)
+            }
+            it.parseAs<PremiumPageListDto>().data.chapter.pages
+        }
+    }
+
+    private fun getAuthToken(name: String): String? {
+        val url = baseUrl.toHttpUrl()
+        return client.cookieJar.loadForRequest(url)
+            .firstOrNull { it.name == name && it.matches(url) && it.expiresAt > System.currentTimeMillis() }
+            ?.value
+            ?.let { URLDecoder.decode(it, "UTF-8") }
+            ?.takeIf { it.isNotBlank() }
+    }
+
+    private suspend fun refreshAccessToken(failedAccessToken: String?): String = authMutex.withLock {
+        // Refresh tokens rotate; another chapter request may have already renewed the session.
+        getAuthToken("access_token")?.takeIf { it != failedAccessToken }?.let { return@withLock it }
+
+        val refreshToken = getAuthToken("refresh_token")
+            ?: throw IOException("Asura Scans session expired. Log in again in WebView.")
+        val session = client.post(
+            "$apiUrl/auth/refresh",
+            Fetch.XHR,
+            RefreshTokenDto(refreshToken).toJsonRequestBody(),
+            ensureSuccess = false,
+        ).use {
+            when {
+                it.code == 401 -> throw IOException("Asura Scans session expired. Log in again in WebView.")
+                !it.isSuccessful -> throw HttpException(it.code)
+            }
+            it.parseAs<DataDto<SessionDto>>().data
+                ?: throw IOException("Asura Scans returned an empty session.")
+        }
+        val expiresAt = Instant.parse(session.expiresAt).toEpochMilliseconds()
+        if (session.accessToken.isBlank() || session.refreshToken.isBlank() || expiresAt <= System.currentTimeMillis()) {
+            throw IOException("Asura Scans returned an invalid session.")
+        }
+
+        val url = baseUrl.toHttpUrl()
+        fun authCookie(name: String, value: String, expiresAt: Long): Cookie = Cookie.Builder()
+            .name(name)
+            .value(URLEncoder.encode(value, "UTF-8"))
+            .hostOnlyDomain(url.host)
+            .path("/")
+            .secure()
+            .expiresAt(expiresAt)
+            .build()
+
+        client.cookieJar.saveFromResponse(
+            url,
+            listOf(
+                authCookie("access_token", session.accessToken, expiresAt),
+                authCookie("refresh_token", session.refreshToken, System.currentTimeMillis() + 30.days.inWholeMilliseconds),
+            ),
+        )
+        session.accessToken
     }
 
     // ============================== Filters ==============================
